@@ -1,0 +1,300 @@
+---
+# =============================================================================
+# PLEX MEDIA SERVER STACK
+# =============================================================================
+# A complete media server stack with automated downloading and organization
+#
+# Services:
+#   - Plex:        Media server (port 32400)
+#   - Sonarr:      TV show management (port 8989)
+#   - Radarr:      Movie management (port 7878)
+#   - Bazarr:      Subtitle management (port 6767)
+#   - Prowlarr:    Indexer management (port 9696)
+#   - Overseerr:   Request management (port 5055)
+#   - Tautulli:    Plex statistics (port 8181)
+#   - qBittorrent: Torrent client through VPN (port 8080)
+#   - Gluetun:     VPN container
+#   - FlareSolverr: Cloudflare bypass (port 8191)
+#   - Heimdall:    Dashboard (port 8090)
+#   - Portainer:   Docker management (port 9000)
+#   - Kometa:      Plex collections manager
+#
+# Quick Start:
+#   1. Copy .env.example to .env and fill in your values
+#   2. Create directories: mkdir -p config/{gluetun,qbittorrent,plex,sonarr,radarr,bazarr,prowlarr,overseerr,tautulli,heimdall,portainer,kometa} downloads media/{movies,tv,music}
+#   3. Run: docker-compose up -d
+#   4. Access Heimdall dashboard at http://localhost:8090
+#
+# Setup order:
+#   1. Prowlarr - Add indexers
+#   2. Sonarr/Radarr - Add download client (qBittorrent) and connect to Prowlarr
+#   3. Plex - Set up libraries pointing to /movies, /tv, /music
+#   4. Overseerr - Connect to Plex, Sonarr, Radarr
+#   5. Bazarr - Connect to Sonarr/Radarr for subtitles
+#   6. Tautulli - Connect to Plex for stats
+# =============================================================================
+
+services:
+  # VPN Container - All torrent traffic routes through this
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - 8080:8080  # qBittorrent WebUI
+      - 6881:6881  # qBittorrent TCP
+      - 6881:6881/udp  # qBittorrent UDP
+    environment:
+      - VPN_SERVICE_PROVIDER=private internet access
+      - OPENVPN_USER=${PIA_USERNAME}
+      - OPENVPN_PASSWORD=${PIA_PASSWORD}
+      - SERVER_REGIONS=${PIA_REGION}
+      - TZ=${TZ}
+      - FIREWALL_OUTBOUND_SUBNETS=192.168.1.0/24  # Allow local network access
+    volumes:
+      - ${CONFIG_PATH:-./config}/gluetun:/gluetun
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # qBittorrent - Torrent client running through VPN
+  qbittorrent:
+    image: linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    network_mode: "service:gluetun"  # Routes all traffic through VPN
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+      - WEBUI_PORT=8080
+    volumes:
+      - ${CONFIG_PATH:-./config}/qbittorrent:/config
+      - ${DOWNLOADS_PATH:-./downloads}:/downloads
+    restart: unless-stopped
+    depends_on:
+      - gluetun
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Plex Media Server - Main media server
+  plex:
+    image: plexinc/pms-docker:latest
+    container_name: plex
+    network_mode: host  # Easier for discovery and remote access
+    environment:
+      - TZ=${TZ}
+      - PLEX_CLAIM=${PLEX_CLAIM}
+      - ADVERTISE_IP=${PLEX_ADVERTISE_IP}
+      - PLEX_UID=${PUID}
+      - PLEX_GID=${PGID}
+    volumes:
+      - ${CONFIG_PATH:-./config}/plex:/config
+      - ${MEDIA_PATH:-./media}/Movies:/movies
+      - ${MEDIA_PATH:-./media}/TV:/tv
+      - ${MEDIA_PATH:-./media}/Music:/music
+      - ${TRANSCODE_PATH:-/tmp/plex_transcode}:/transcode  # Use tmpfs for fast transcoding
+    devices:
+      - /dev/dri:/dev/dri  # Hardware transcoding (Intel Quick Sync)
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Tautulli - Plex monitoring and statistics
+  tautulli:
+    image: tautulli/tautulli:latest
+    container_name: tautulli
+    ports:
+      - 8181:8181
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_PATH:-./config}/tautulli:/config
+      - ${CONFIG_PATH:-./config}/plex/Library/Application Support/Plex Media Server/Logs:/plex_logs:ro
+    restart: unless-stopped
+    depends_on:
+      - plex
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Prowlarr - Indexer manager for Sonarr/Radarr
+  prowlarr:
+    image: linuxserver/prowlarr:latest
+    container_name: prowlarr
+    ports:
+      - 9696:9696
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_PATH:-./config}/prowlarr:/config
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # FlareSolverr - Cloudflare bypass for Prowlarr
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    ports:
+      - 8191:8191
+    environment:
+      - LOG_LEVEL=info
+      - LOG_HTML=false
+      - CAPTCHA_SOLVER=none
+      - TZ=${TZ}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Sonarr - TV show automation
+  sonarr:
+    image: linuxserver/sonarr:latest
+    container_name: sonarr
+    ports:
+      - 8989:8989
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_PATH:-./config}/sonarr:/config
+      - ${MEDIA_PATH:-./media}/TV:/tv
+      - ${DOWNLOADS_PATH:-./downloads}:/downloads
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Radarr - Movie automation
+  radarr:
+    image: linuxserver/radarr:latest
+    container_name: radarr
+    ports:
+      - 7878:7878
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_PATH:-./config}/radarr:/config
+      - ${MEDIA_PATH:-./media}/Movies:/movies
+      - ${DOWNLOADS_PATH:-./downloads}:/downloads
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Bazarr - Subtitle automation
+  bazarr:
+    image: linuxserver/bazarr:latest
+    container_name: bazarr
+    ports:
+      - 6767:6767
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_PATH:-./config}/bazarr:/config
+      - ${MEDIA_PATH:-./media}/Movies:/movies
+      - ${MEDIA_PATH:-./media}/TV:/tv
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Overseerr - Request management
+  overseerr:
+    image: linuxserver/overseerr:latest
+    container_name: overseerr
+    ports:
+      - 5055:5055
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_PATH:-./config}/overseerr:/config
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Portainer - Optional Docker management GUI
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    ports:
+      - 9000:9000
+      - 9443:9443
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${CONFIG_PATH:-./config}/portainer:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Heimdall - Application dashboard
+  heimdall:
+    image: linuxserver/heimdall:latest
+    container_name: heimdall
+    ports:
+      - 8090:80
+      - 8091:443
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_PATH:-./config}/heimdall:/config
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+  # Kometa (Plex Meta Manager) - Collections and metadata
+  kometa:
+    image: kometateam/kometa:latest
+    container_name: kometa
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+      - KOMETA_RUN=true
+      - KOMETA_TIME=03:00  # Run daily at 3 AM
+    volumes:
+      - ${CONFIG_PATH:-./config}/kometa:/config
+    restart: unless-stopped
+    depends_on:
+      - plex
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
+# No named volumes needed - everything uses bind mounts

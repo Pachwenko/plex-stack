@@ -1,0 +1,104 @@
+#!/bin/bash
+# Borg Backup Script for Unraid
+# Copy this file to borg-backup.sh and fill in your values
+#
+# Required: Set up rclone remotes before using:
+#   rclone config  # Create remotes for your cloud storage
+
+LOGFILE="/boot/logs/Borg.txt"
+
+# Close if borg/rclone running
+if docker ps --format '{{.Names}}' | grep -q "borg-backup"; then
+    echo "$(date "+%m-%d-%Y %T") : Backup already running, exiting" 2>&1 | tee -a $LOGFILE
+    exit
+fi
+
+if pgrep "rclone" > /dev/null; then
+    echo "$(date "+%m-%d-%Y %T") : Rclone already running, exiting" 2>&1 | tee -a $LOGFILE
+    exit
+fi
+
+# =============================================================================
+# CONFIGURATION - Update these values for your setup
+# =============================================================================
+export BORG_REPO='/repo'
+export BORG_PASSPHRASE='YOUR_BORG_PASSPHRASE_HERE'
+
+# Rclone remote destinations (create with: rclone config)
+export CLOUDDEST='YourRcloneRemote:YourBucket'
+export DOCS_DEST='YourGoogleDrive:AutomatedBackups/Documents'
+
+# Local paths (adjust for your Unraid setup)
+BORG_LOCAL_PATH="/mnt/user/Main/borg"
+BACKUP_SOURCE="/mnt/user/Main/ImportantStuff"
+BORG_CONFIG="/mnt/user/appdata/borg"
+DOCS_SOURCE="/mnt/user/Main/ImportantStuff/Documents"
+# =============================================================================
+
+SECONDS=0
+
+echo "$(date "+%m-%d-%Y %T") : Borg backup has started" 2>&1 | tee -a $LOGFILE
+
+# Run borg create via Docker
+docker run --rm --name borg-backup \
+    -v $BORG_LOCAL_PATH:/repo \
+    -v $BACKUP_SOURCE:/backup:ro \
+    -v $BORG_CONFIG:/root/.config/borg \
+    -v $BORG_CONFIG/cache:/root/.cache/borg \
+    -e BORG_PASSPHRASE="$BORG_PASSPHRASE" \
+    -e BORG_REPO="$BORG_REPO" \
+    borgbackup/borg:latest \
+    create \
+    --verbose \
+    --stats \
+    --show-rc \
+    --compression zstd,12 \
+    --exclude-caches \
+    ::'{hostname}-{now}' \
+    /backup \
+    >> $LOGFILE 2>&1
+
+backup_exit=$?
+
+# Run borg prune via Docker
+docker run --rm --name borg-prune \
+    -v $BORG_LOCAL_PATH:/repo \
+    -v $BORG_CONFIG:/root/.config/borg \
+    -v $BORG_CONFIG/cache:/root/.cache/borg \
+    -e BORG_PASSPHRASE="$BORG_PASSPHRASE" \
+    -e BORG_REPO="$BORG_REPO" \
+    borgbackup/borg:latest \
+    prune \
+    --list \
+    --show-rc \
+    --keep-weekly 2 \
+    --keep-monthly 1 \
+    >> $LOGFILE 2>&1
+
+prune_exit=$?
+
+# Use highest exit code as global exit code
+global_exit=$(( backup_exit > prune_exit ? backup_exit : prune_exit ))
+
+# Execute rclone sync if no errors
+if [ ${global_exit} -eq 0 ]; then
+    borgstart=$SECONDS
+    echo "$(date "+%m-%d-%Y %T") : Borg backup completed in $(($borgstart / 3600))h:$(($borgstart % 3600 / 60))m:$(($borgstart % 60))s" 2>&1 | tee -a $LOGFILE
+
+    # Reset timer
+    SECONDS=0
+    echo "$(date "+%m-%d-%Y %T") : Rclone Borg sync has started" >> $LOGFILE
+
+    # Sync borg repo to cloud storage
+    rclone sync $BORG_LOCAL_PATH $CLOUDDEST -P --stats 1s -v 2>&1 | tee -a $LOGFILE
+
+    # Sync Documents to secondary cloud storage
+    rclone sync $DOCS_SOURCE $DOCS_DEST -P --stats 1s -v 2>&1 | tee -a $LOGFILE
+
+    rclonestart=$SECONDS
+    echo "$(date "+%m-%d-%Y %T") : Rclone Borg sync completed in $(($rclonestart / 3600))h:$(($rclonestart % 3600 / 60))m:$(($rclonestart % 60))s" 2>&1 | tee -a $LOGFILE
+else
+    echo "$(date "+%m-%d-%Y %T") : Borg has errors code: $global_exit" 2>&1 | tee -a $LOGFILE
+fi
+
+exit ${global_exit}
